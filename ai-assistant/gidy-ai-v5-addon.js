@@ -1,6 +1,10 @@
-/* GIDY AI FRONTEND V5 ADD-ON
-   Load AFTER the existing script.js. Does not replace existing UI.
-*/
+
+/* =========================================================
+   GIDY AI — FRONTEND INTEGRATION V5.1
+   Guest chat • Optional Supabase session • File uploads
+   Provider-neutral interface • Friendly error messages
+   ========================================================= */
+
 (() => {
   "use strict";
 
@@ -9,227 +13,441 @@
   document.addEventListener("DOMContentLoaded", () => {
     const form = document.getElementById("chatForm");
     const input = document.getElementById("userInput");
-    const send = document.getElementById("sendBtn");
-    const status = document.getElementById("recordingStatus");
-    const stopButton = document.getElementById("stopRecording");
-    const voiceButton = document.getElementById("voiceButton");
+    const sendButton = document.getElementById("sendBtn");
     const speakToggle = document.getElementById("speakReplies");
+    const voiceButton = document.getElementById("voiceButton");
+    const stopButton = document.getElementById("stopRecording");
+    const recordingStatus = document.getElementById("recordingStatus");
+    const attachmentPreview = document.getElementById("attachmentPreview");
 
     if (!form || !input) return;
 
-    // Remove only the old submit handler. Keep all existing file-picker handlers.
+    // Remove the original submit listener, which blocks guests.
     if (typeof sendMessage === "function") {
       form.removeEventListener("submit", sendMessage);
     }
 
     let sending = false;
     let recorder = null;
-    let recordingChunks = [];
     let recordingStream = null;
+    let recordingChunks = [];
 
-    function currentFiles() {
-      return Array.isArray(attachments) ? attachments : [];
+    const friendlyError = () =>
+      "I couldn't complete that request just now. Please try again in a moment. Your message is still here.";
+
+    function selectedFiles() {
+      return Array.isArray(attachments) ? attachments.slice() : [];
     }
 
-    function clearSelectedFiles() {
+    function clearFiles() {
       if (Array.isArray(attachments)) attachments.length = 0;
-      const preview = document.getElementById("attachmentPreview");
-      if (preview) preview.innerHTML = "";
-      ["imageInput", "pdfInput", "documentInput", "audioInput", "videoInput"]
-        .forEach(id => {
-          const el = document.getElementById(id);
-          if (el) el.value = "";
-        });
+
+      if (attachmentPreview) {
+        attachmentPreview.replaceChildren();
+      }
+
+      [
+        "imageInput",
+        "pdfInput",
+        "documentInput",
+        "audioInput",
+        "videoInput"
+      ].forEach(id => {
+        const picker = document.getElementById(id);
+        if (picker) picker.value = "";
+      });
     }
 
-    async function speak(text) {
-      if (!speakToggle?.checked || !text) return;
+    async function getAccessToken() {
       try {
+        if (
+          typeof supabaseClient === "undefined" ||
+          !supabaseClient
+        ) {
+          return null;
+        }
+
+        const { data, error } =
+          await supabaseClient.auth.getSession();
+
+        if (error) {
+          console.warn("Account session unavailable.");
+          return null;
+        }
+
+        return data?.session?.access_token || null;
+
+      } catch (error) {
+        console.warn("Could not read account session.");
+        return null;
+      }
+    }
+
+    async function requestHeaders() {
+      const headers = {};
+      const token = await getAccessToken();
+
+      if (token) {
+        headers.Authorization = `Bearer ${token}`;
+      }
+
+      return headers;
+    }
+
+    function showFriendlyFailure() {
+      if (typeof addMessage === "function") {
+        addMessage(
+          "assistant",
+          "⚠️ " + friendlyError()
+        );
+      }
+    }
+
+    // TEXT-TO-SPEECH
+    async function speakReply(text) {
+      if (!speakToggle?.checked || !text) return;
+
+      try {
+        const headers = await requestHeaders();
+
+        headers["Content-Type"] = "application/json";
+
         const response = await fetch(API + "/speak", {
           method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ text: String(text).slice(0, 5000) })
+          headers,
+          body: JSON.stringify({
+            text: String(text).slice(0, 4500)
+          })
         });
-        if (!response.ok) throw new Error("Speech service unavailable.");
+
+        if (!response.ok) {
+          throw new Error("Speech unavailable");
+        }
+
         const audioBlob = await response.blob();
         const audioUrl = URL.createObjectURL(audioBlob);
         const audio = new Audio(audioUrl);
+
         audio.onended = () => URL.revokeObjectURL(audioUrl);
+        audio.onerror = () => URL.revokeObjectURL(audioUrl);
+
         await audio.play();
+
       } catch (error) {
-        console.warn("Gidy AI speech:", error);
+        console.warn("Speech playback unavailable.");
       }
     }
 
+    // SEND MESSAGE AND REAL FILE ATTACHMENTS
     async function sendCurrentMessage(event) {
       if (event) event.preventDefault();
+
       if (sending) return;
 
-      const message = input.value.trim();
-      const files = currentFiles().slice();
-      if (!message && files.length === 0) return;
+      const messageText = input.value.trim();
+      const files = selectedFiles();
+
+      if (!messageText && files.length === 0) return;
+
+      // Maximum 8 files.
+      if (files.length > 8) {
+        addMessage?.(
+          "assistant",
+          "Please attach no more than 8 files in one message."
+        );
+        return;
+      }
+
+      // Maximum 10 MB per file and 20 MB combined.
+      const totalBytes = files.reduce(
+        (sum, file) => sum + (file?.size || 0),
+        0
+      );
+
+      if (
+        files.some(file => file.size > 10 * 1024 * 1024) ||
+        totalBytes > 20 * 1024 * 1024
+      ) {
+        addMessage?.(
+          "assistant",
+          "Each file must be 10 MB or smaller, and all files together must be 20 MB or smaller."
+        );
+        return;
+      }
 
       sending = true;
-      if (send) {
-        send.disabled = true;
-        send.textContent = "…";
+
+      if (sendButton) {
+        sendButton.disabled = true;
+        sendButton.textContent = "…";
       }
 
-      if (typeof addMessage === "function") {
-        addMessage("user", message || "Please analyze my attachments.");
-      }
+      addMessage?.(
+        "user",
+        messageText || "Please analyze the attached file(s)."
+      );
 
       input.value = "";
+
       try {
-        if (typeof saveConversationToHistory === "function") {
-          const sessions = typeof getStoredHistory === "function"
-            ? getStoredHistory() : [];
-          if (!sessions.some(item => item.id === conversationId)) {
-            saveConversationToHistory(
-              conversationId,
-              (message || files[0]?.name || "New Chat").slice(0, 28)
-            );
+        // Save conversation title in existing local history.
+        if (
+          typeof saveConversationToHistory === "function" &&
+          typeof getStoredHistory === "function"
+        ) {
+          const history = getStoredHistory();
+
+          if (!history.some(item => item.id === conversationId)) {
+            const title = (
+              messageText ||
+              files[0]?.name ||
+              "New conversation"
+            ).slice(0, 42);
+
+            saveConversationToHistory(conversationId, title);
           }
         }
 
+        // Send actual file contents, not only file names.
         const payload = new FormData();
-        payload.append("message", message);
+
+        payload.append("message", messageText);
         payload.append("conversationId", conversationId);
 
-        files.forEach(file => payload.append("files", file, file.name));
+        files.forEach(file => {
+          payload.append("files", file, file.name);
+        });
+
+        const headers = await requestHeaders();
 
         const response = await fetch(API + "/chat", {
           method: "POST",
+          headers,
           body: payload
         });
-        const data = await response.json().catch(() => ({}));
-        if (!response.ok || !data.success) {
-          throw new Error(data.error || `Server error ${response.status}`);
+
+        const result = await response.json().catch(() => ({}));
+
+        if (!response.ok || result.success === false) {
+          console.error(
+            "Gidy AI request failed:",
+            response.status,
+            result.error || "No server detail"
+          );
+
+          throw new Error("Request failed");
         }
 
-        const answer = data.reply || data.response || "No response received.";
+        const answer = result.reply || result.response;
+
+        if (!answer || typeof answer !== "string") {
+          throw new Error("Empty response");
+        }
+
         if (typeof streamTextResponse === "function") {
           await streamTextResponse(answer);
-        } else if (typeof addMessage === "function") {
-          addMessage("assistant", answer);
+        } else {
+          addMessage?.("assistant", answer);
         }
 
-        if (data.attachments?.length && typeof saveConversationToHistory === "function") {
-          saveConversationToHistory(conversationId, message.slice(0, 28) || data.attachments[0]);
-        }
-        clearSelectedFiles();
-        await speak(answer);
+        clearFiles();
+
+        await speakReply(answer);
+
       } catch (error) {
-        if (typeof addMessage === "function") {
-          addMessage("assistant", "⚠️ " + error.message);
-        }
+        console.error(
+          "Gidy AI request could not be completed:",
+          error
+        );
+
+        showFriendlyFailure();
+
       } finally {
         sending = false;
-        if (send) {
-          send.disabled = false;
-          send.textContent = "➤";
+
+        if (sendButton) {
+          sendButton.disabled = false;
+          sendButton.textContent = "➤";
         }
       }
     }
 
     form.addEventListener("submit", sendCurrentMessage);
 
-    // Intercept Enter before the old anonymous keydown handler.
-    input.addEventListener("keydown", event => {
-      if (event.key === "Enter" && !event.shiftKey) {
-        event.preventDefault();
-        event.stopImmediatePropagation();
-        sendCurrentMessage(event);
-      }
-    }, true);
+    // Prevent Enter from triggering two messages.
+    input.addEventListener(
+      "keydown",
+      event => {
+        if (event.key === "Enter" && !event.shiftKey) {
+          event.preventDefault();
+          event.stopImmediatePropagation();
+          sendCurrentMessage(event);
+        }
+      },
+      true
+    );
 
-    // Guest use is enabled. Email authentication remains optional.
-    const authStatus = document.getElementById("authStatus");
-    if (authStatus && !authStatus.textContent.includes("Signed in:")) {
-      authStatus.textContent = "Guest mode — sign in to identify your account";
+    // Keep the interface branded as Gidy AI.
+    const statusLine = document.querySelector(".top-title span");
+
+    if (statusLine) {
+      statusLine.innerHTML =
+        '<i class="online-dot"></i> Ready to help you learn';
     }
 
-    async function transcribeBlob(blob) {
+    const accountStatus = document.getElementById("authStatus");
+
+    if (
+      accountStatus &&
+      !accountStatus.textContent.includes("Signed in:")
+    ) {
+      accountStatus.textContent =
+        "Guest mode — sign in optionally to use your account";
+    }
+
+    // AUDIO TRANSCRIPTION
+    async function transcribeRecording(blob) {
       const data = new FormData();
-      const extension = blob.type.includes("ogg") ? "ogg" : "webm";
-      data.append("audio", blob, `gidy-recording.${extension}`);
+
+      const ext = blob.type.includes("ogg") ? "ogg" : "webm";
+
+      data.append(
+        "audio",
+        blob,
+        `gidy-recording.${ext}`
+      );
+
+      const headers = await requestHeaders();
+
       const response = await fetch(API + "/transcribe", {
         method: "POST",
+        headers,
         body: data
       });
+
       const result = await response.json().catch(() => ({}));
-      if (!response.ok || !result.success) {
-        throw new Error(result.error || "Voice transcription failed.");
+
+      if (
+        !response.ok ||
+        !result.success ||
+        !result.text
+      ) {
+        throw new Error("Transcription unavailable");
       }
-      if (result.text) {
-        input.value = (input.value ? input.value + " " : "") + result.text;
-        input.focus();
-      }
+
+      input.value =
+        (input.value ? input.value + " " : "") +
+        result.text;
+
+      input.focus();
     }
 
+    // START VOICE RECORDING
     async function startRecording() {
-      if (!navigator.mediaDevices?.getUserMedia || !window.MediaRecorder) {
-        throw new Error("Voice recording is not supported by this browser.");
+      if (
+        !navigator.mediaDevices?.getUserMedia ||
+        !window.MediaRecorder
+      ) {
+        throw new Error(
+          "Voice recording is not supported in this browser."
+        );
       }
-      recordingStream = await navigator.mediaDevices.getUserMedia({ audio: true });
+
+      recordingStream =
+        await navigator.mediaDevices.getUserMedia({
+          audio: true
+        });
+
       recordingChunks = [];
+
       recorder = new MediaRecorder(recordingStream);
+
       recorder.ondataavailable = event => {
-        if (event.data?.size) recordingChunks.push(event.data);
+        if (event.data?.size) {
+          recordingChunks.push(event.data);
+        }
       };
+
       recorder.onstop = async () => {
         try {
           const blob = new Blob(recordingChunks, {
             type: recorder?.mimeType || "audio/webm"
           });
-          if (blob.size) await transcribeBlob(blob);
-        } catch (error) {
-          if (typeof addMessage === "function") {
-            addMessage("assistant", "⚠️ " + error.message);
+
+          if (blob.size) {
+            await transcribeRecording(blob);
           }
+
+        } catch (error) {
+          addMessage?.(
+            "assistant",
+            "⚠️ Voice transcription is temporarily unavailable. You can type your message instead."
+          );
+
         } finally {
-          recordingStream?.getTracks().forEach(track => track.stop());
+          recordingStream?.getTracks().forEach(track => {
+            track.stop();
+          });
+
           recordingStream = null;
-          if (status) status.hidden = true;
-          if (voiceButton) voiceButton.textContent = "🎤";
+
+          if (recordingStatus) {
+            recordingStatus.hidden = true;
+          }
+
+          if (voiceButton) {
+            voiceButton.textContent = "🎤";
+          }
         }
       };
+
       recorder.start();
-      if (status) status.hidden = false;
-      if (voiceButton) voiceButton.textContent = "⏹";
+
+      if (recordingStatus) {
+        recordingStatus.hidden = false;
+      }
+
+      if (voiceButton) {
+        voiceButton.textContent = "⏹";
+      }
     }
 
+    // STOP VOICE RECORDING
     function stopRecording() {
-      if (recorder && recorder.state !== "inactive") recorder.stop();
+      if (
+        recorder &&
+        recorder.state !== "inactive"
+      ) {
+        recorder.stop();
+      }
     }
 
-    voiceButton?.addEventListener("click", async () => {
-      try {
-        if (recorder && recorder.state === "recording") {
-          stopRecording();
-        } else {
-          await startRecording();
-        }
-      } catch (error) {
-        if (typeof addMessage === "function") {
-          addMessage("assistant", "⚠️ " + error.message);
+    voiceButton?.addEventListener(
+      "click",
+      async () => {
+        try {
+          if (recorder?.state === "recording") {
+            stopRecording();
+          } else {
+            await startRecording();
+          }
+
+        } catch (error) {
+          addMessage?.(
+            "assistant",
+            "⚠️ Microphone access is unavailable. Check your browser permission and try again."
+          );
         }
       }
-    });
+    );
 
-    stopButton?.addEventListener("click", stopRecording);
+    stopButton?.addEventListener(
+      "click",
+      stopRecording
+    );
 
-    // Health check is informational only; it does not block guest use.
-    fetch(API + "/health")
-      .then(response => response.json())
-      .then(data => {
-        const title = document.querySelector(".top-title span");
-        if (title && data.success) {
-          title.innerHTML = '<i class="online-dot"></i> Gemini-powered learning companion';
-        }
-      })
-      .catch(() => {});
-
-    console.log("Gidy AI V5 frontend integration loaded.");
+    console.log(
+      "Gidy AI V5.1 frontend integration loaded."
+    );
   });
 })();
